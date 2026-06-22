@@ -22,7 +22,8 @@
 用法：
     python daily_ever_day.py                 # 跑昨天（UTC+8）
     python daily_ever_day.py --date 2026-06-15   # 回补指定数据日期
-    python daily_ever_day.py --date 2026-06-15 --skip-download   # 只建表+跑数+导出
+    python daily_ever_day.py --date 2026-06-15 --download        # 跑完再下载到本地
+    python daily_ever_day.py --range 2025-06-18_2026-05-22   # 按天回补双闭区间
 """
 import argparse
 import concurrent.futures as cf
@@ -53,14 +54,31 @@ def yesterday_utc8() -> date:
     return (datetime.now(ZoneInfo(TZ)) - timedelta(days=1)).date()
 
 
+def parse_range(s: str):
+    """解析 START_END（双闭区间），如 2025-06-18_2026-05-22，返回 (start, end)。"""
+    try:
+        a, b = s.split("_", 1)
+        start = datetime.strptime(a, "%Y-%m-%d").date()
+        end   = datetime.strptime(b, "%Y-%m-%d").date()
+    except ValueError:
+        raise SystemExit(f"--range 格式应为 START_END，如 2025-06-18_2026-05-22，得到：{s}")
+    if start > end:
+        raise SystemExit(f"--range 起始日期晚于结束日期：{start} > {end}")
+    return start, end
+
+
 def clean(col: str) -> str:
     """BQ 里把 BIGNUMERIC 转成干净字符串：去尾零、去多余小数点，整数原样、零是 0。"""
     s = f"CAST({col} AS STRING)"
     return f"IF(STRPOS({s},'.')>0, RTRIM(RTRIM({s},'0'),'.'), {s}) AS {col}"
 
 
-def names(d: date):
-    suffix = d.strftime("%Y_%m_%d")
+def names(start: date, end: date = None):
+    """单天 → ever_day_2026_06_17；多天 → ever_day_2025_06_18__2026_05_22。"""
+    if end is None or end == start:
+        suffix = start.strftime("%Y_%m_%d")
+    else:
+        suffix = f"{start:%Y_%m_%d}__{end:%Y_%m_%d}"
     return {
         "suffix":    suffix,
         "table":     f"{PROJECT}.{DATASET}.ever_day_{suffix}",
@@ -93,10 +111,11 @@ def create_table(bq: bigquery.Client, table: str):
     print(f"[1/4] 表就绪：{table}")
 
 
-def run_merge(bq: bigquery.Client, table: str, d: date):
-    d_next = d + timedelta(days=1)
-    start = d.strftime("%Y-%m-%d 00:00:00")
-    end   = d_next.strftime("%Y-%m-%d 00:00:00")
+def run_merge(bq: bigquery.Client, table: str, d_start: date, d_end: date):
+    # 时间窗：[起始日 00:00, 结束日+1 00:00)，双闭区间。SQL 里按 DATE_TIME 分组，
+    # 一次 MERGE 即可对窗内每一天各产出一组聚合行（聚合逻辑不变）。
+    start = d_start.strftime("%Y-%m-%d 00:00:00")
+    end   = (d_end + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
     sql = f"""
     MERGE INTO `{table}` AS T
     USING (
@@ -186,7 +205,8 @@ def run_merge(bq: bigquery.Client, table: str, d: date):
     job = bq.query(sql, location=LOCATION)
     job.result()
     affected = job.num_dml_affected_rows
-    print(f"[2/4] MERGE 完成（{d} UTC+8），影响 {affected:,} 行，用时 {time.time()-t:.0f}s")
+    span = f"{d_start}" if d_start == d_end else f"{d_start}~{d_end}"
+    print(f"[2/4] MERGE 完成（{span} UTC+8），影响 {affected:,} 行，用时 {time.time()-t:.0f}s")
     return affected
 
 
@@ -279,32 +299,43 @@ def merge_csv(local_dir: str, prefix: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--date", help="数据日期 YYYY-MM-DD（默认 UTC+8 昨天）")
-    ap.add_argument("--skip-download", action="store_true", help="只建表+跑数+导出，不下载")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--date", help="数据日期 YYYY-MM-DD（默认 UTC+8 昨天）")
+    g.add_argument("--range", dest="range",
+                   help="数据日期范围 START_END（双闭区间），如 2025-06-18_2026-05-22")
+    ap.add_argument("--download", action="store_true",
+                    help="跑完把导出的 CSV 下载到本地（不加则只建表+跑数+导出）")
     ap.add_argument("--merge", action="store_true",
-                    help="下载后把分片合并成单个 <日期>.csv（同目录，保留原分片）")
+                    help="下载后把分片合并成单个 <后缀>.csv（同目录，保留原分片）")
     args = ap.parse_args()
 
-    d = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else yesterday_utc8()
-    nm = names(d)
-    print(f"=== 处理数据日期 {d}（UTC+8）　后缀 {nm['suffix']} ===")
+    if args.range:
+        start, end = parse_range(args.range)
+    elif args.date:
+        start = end = datetime.strptime(args.date, "%Y-%m-%d").date()
+    else:
+        start = end = yesterday_utc8()
+
+    nm = names(start, end)
+    span = f"{start}" if start == end else f"{start} ~ {end}（双闭，{(end - start).days + 1} 天）"
+    print(f"=== 处理数据日期 {span}（UTC+8）　后缀 {nm['suffix']} ===")
 
     bq = bigquery.Client(project=PROJECT)
     sc = storage.Client(project=PROJECT)
 
     create_table(bq, nm["table"])
-    expected = run_merge(bq, nm["table"], d)
+    expected = run_merge(bq, nm["table"], start, end)   # 一次 MERGE 覆盖整段，按天聚合
     ensure_bucket(sc)
-    export_to_gcs(bq, nm["table"], nm["prefix"])
-    if not args.skip_download:
+    export_to_gcs(bq, nm["table"], nm["prefix"])         # 一次导出 → 一个目录
+    if args.download:
         files_ok, data_rows = download(sc, nm["prefix"], nm["local_dir"])
-        # 校验：本地数据行数 应等于 MERGE 写入表的行数
+        # 校验：本地数据行数 应等于 MERGE 写入表的行数（整段所有天合计）
         match = (data_rows == expected)
         flag = "✅" if (files_ok and match) else "❌"
         print(f"[校验] {flag} 本地数据行 {data_rows:,} / 期望 {expected:,}"
               f"{'（一致）' if match else '（不一致！）'}")
         if not (files_ok and match):
-            print("数据不完整或行数不符，请重跑该日期。")
+            print("数据不完整或行数不符，请重跑该区间。")
             sys.exit(1)
         if args.merge:
             merge_csv(nm["local_dir"], nm["prefix"])
