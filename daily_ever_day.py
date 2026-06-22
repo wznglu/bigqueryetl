@@ -24,6 +24,7 @@
     python daily_ever_day.py --date 2026-06-15   # 回补指定数据日期
     python daily_ever_day.py --date 2026-06-15 --download        # 跑完再下载到本地
     python daily_ever_day.py --range 2025-06-18_2026-05-22   # 按天回补双闭区间
+    python daily_ever_day.py --schedule 01:00                # 常驻：每天 01:00(UTC+8) 跑上一天
 """
 import argparse
 import concurrent.futures as cf
@@ -297,31 +298,12 @@ def merge_csv(local_dir: str, prefix: str) -> str:
     return out_path
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    g = ap.add_mutually_exclusive_group()
-    g.add_argument("--date", help="数据日期 YYYY-MM-DD（默认 UTC+8 昨天）")
-    g.add_argument("--range", dest="range",
-                   help="数据日期范围 START_END（双闭区间），如 2025-06-18_2026-05-22")
-    ap.add_argument("--download", action="store_true",
-                    help="跑完把导出的 CSV 下载到本地（不加则只建表+跑数+导出）")
-    ap.add_argument("--merge", action="store_true",
-                    help="下载后把分片合并成单个 <后缀>.csv（同目录，保留原分片）")
-    args = ap.parse_args()
-
-    if args.range:
-        start, end = parse_range(args.range)
-    elif args.date:
-        start = end = datetime.strptime(args.date, "%Y-%m-%d").date()
-    else:
-        start = end = yesterday_utc8()
-
+def run_once(bq: bigquery.Client, sc: storage.Client,
+             start: date, end: date, args) -> bool:
+    """跑一段区间：建表 → MERGE → 导出 →（可选）下载+校验。返回是否成功。"""
     nm = names(start, end)
     span = f"{start}" if start == end else f"{start} ~ {end}（双闭，{(end - start).days + 1} 天）"
     print(f"=== 处理数据日期 {span}（UTC+8）　后缀 {nm['suffix']} ===")
-
-    bq = bigquery.Client(project=PROJECT)
-    sc = storage.Client(project=PROJECT)
 
     create_table(bq, nm["table"])
     expected = run_merge(bq, nm["table"], start, end)   # 一次 MERGE 覆盖整段，按天聚合
@@ -336,10 +318,66 @@ def main():
               f"{'（一致）' if match else '（不一致！）'}")
         if not (files_ok and match):
             print("数据不完整或行数不符，请重跑该区间。")
-            sys.exit(1)
+            return False
         if args.merge:
             merge_csv(nm["local_dir"], nm["prefix"])
     print("=== 完成 ===")
+    return True
+
+
+def schedule_loop(at_hhmm: str, args):
+    """常驻进程：每天在 at_hhmm（UTC+8）跑一次「上一天」的数据。"""
+    tz = ZoneInfo(TZ)
+    hh, mm = map(int, at_hhmm.split(":"))
+    bq = bigquery.Client(project=PROJECT)
+    sc = storage.Client(project=PROJECT)
+    print(f"### 定时模式：每天 {at_hhmm}（{TZ}）跑上一天数据，Ctrl-C 退出 ###")
+    while True:
+        now = datetime.now(tz)
+        nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        wait = (nxt - now).total_seconds()
+        print(f"[等待] 下次运行 {nxt:%Y-%m-%d %H:%M}（{wait/3600:.1f} 小时后）")
+        time.sleep(wait)
+        d = yesterday_utc8()
+        try:
+            ok = run_once(bq, sc, d, d, args)
+            if not ok:
+                print(f"[警告] {d} 本次未通过校验，等下一天再跑。")
+        except Exception as e:                  # 单次异常不让进程退出
+            print(f"[错误] {d} 处理失败：{e}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--date", help="数据日期 YYYY-MM-DD（默认 UTC+8 昨天）")
+    g.add_argument("--range", dest="range",
+                   help="数据日期范围 START_END（双闭区间），如 2025-06-18_2026-05-22")
+    ap.add_argument("--download", action="store_true",
+                    help="跑完把导出的 CSV 下载到本地（不加则只建表+跑数+导出）")
+    ap.add_argument("--merge", action="store_true",
+                    help="下载后把分片合并成单个 <后缀>.csv（同目录，保留原分片）")
+    ap.add_argument("--schedule", metavar="HH:MM",
+                    help="常驻定时模式：每天该时刻（UTC+8）自动跑上一天，如 01:00")
+    args = ap.parse_args()
+
+    if args.schedule:
+        schedule_loop(args.schedule, args)
+        return
+
+    if args.range:
+        start, end = parse_range(args.range)
+    elif args.date:
+        start = end = datetime.strptime(args.date, "%Y-%m-%d").date()
+    else:
+        start = end = yesterday_utc8()
+
+    bq = bigquery.Client(project=PROJECT)
+    sc = storage.Client(project=PROJECT)
+    if not run_once(bq, sc, start, end, args):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
