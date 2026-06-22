@@ -1,0 +1,13 @@
+# GCP 服务账号私钥 —— 绝不能提交
+kc-poc2-*.json
+*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 导出的数据目录与 CSV
+ever_day_*/
+*.csv
